@@ -10,6 +10,7 @@ import '../services/encryption_service.dart';
 
 /// Manages data persistence for the Teqani Rewards package
 class StorageManager {
+
   final StorageType storageType;
   final Map<String, dynamic>? options;
 
@@ -505,43 +506,6 @@ class StorageManager {
     }
   }
 
-  /// Clear all stored data
-  Future<void> clearAll() async {
-    switch (storageType) {
-      case StorageType.sharedPreferences:
-        await _prefs.clear();
-        break;
-
-      case StorageType.sqlite:
-        await _database.delete('achievements');
-        await _database.delete('streaks');
-        break;
-
-      case StorageType.hive:
-        await _hiveBox.clear();
-        break;
-
-      case StorageType.firebase:
-        final achievements = await _firestore.collection('achievements').get();
-        final streaks = await _firestore.collection('streaks').get();
-
-        for (var doc in achievements.docs) {
-          await doc.reference.delete();
-        }
-        for (var doc in streaks.docs) {
-          await doc.reference.delete();
-        }
-        break;
-
-      case StorageType.custom:
-        await _customStorage.clearAll();
-        break;
-    }
-
-    // Log data cleared event
-    _logStorageEvent('data_cleared', {});
-  }
-
   /// Log storage event
   Future<void> _logStorageEvent(
       String eventName, Map<String, Object>? parameters) async {
@@ -555,4 +519,311 @@ class StorageManager {
       // Ignore analytics errors
     }
   }
+
+  Future<void> saveChallenge(Map<String, dynamic> challenge) async {
+    // Encrypt sensitive data for local storage
+    if (storageType == StorageType.sharedPreferences ||
+        storageType == StorageType.sqlite ||
+        storageType == StorageType.hive) {
+      challenge = _encryptionService.encryptMap(challenge);
+    }
+
+    switch (storageType) {
+      case StorageType.sharedPreferences:
+        final challenges = _prefs.getStringList('challenges') ?? [];
+        final challengeId = challenge['id'] as String;
+
+        // Find and update existing challenge if it exists
+        bool found = false;
+        for (int i = 0; i < challenges.length; i++) {
+          final existingChallenge =
+          jsonDecode(challenges[i]) as Map<String, dynamic>;
+          if (existingChallenge['id'] == challengeId) {
+            challenges[i] = jsonEncode(challenge);
+            found = true;
+            break;
+          }
+        }
+
+        // If challenge doesn't exist, add it
+        if (!found) {
+          challenges.add(jsonEncode(challenge));
+        }
+
+        await _prefs.setStringList('challenges', challenges);
+        break;
+
+      case StorageType.sqlite:
+      // Convert boolean to integer for SQLite and prepare data
+        final challengeData = {
+          'id': challenge['id'],
+          'title': challenge['title'],
+          'description': challenge['description'],
+          'points': challenge['points'],
+          'type': challenge['type'],
+          'progress': challenge['progress'],
+          'startDate': challenge['startDate'] is DateTime
+              ? challenge['startDate'].toIso8601String()
+              : challenge['startDate'],
+          'endDate': challenge['endDate'] is DateTime
+              ? challenge['endDate'].toIso8601String()
+              : challenge['endDate'],
+          'isCompleted': challenge['isCompleted'] == true ? 1 : 0,
+          'lastUpdated': challenge['lastUpdated'] is DateTime
+              ? challenge['lastUpdated'].toIso8601String()
+              : challenge['lastUpdated'] ?? DateTime.now().toIso8601String(),
+        };
+
+        await _database.insert(
+          'challenges',
+          challengeData,
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+        break;
+
+      case StorageType.hive:
+        final challengeId = challenge['id'] as String;
+        // Hive automatically updates if key exists
+        await _hiveBox.put('challenge_$challengeId', {
+          'id': challenge['id'],
+          'title': challenge['title'],
+          'description': challenge['description'],
+          'points': challenge['points'],
+          'type': challenge['type'],
+          'progress': challenge['progress'],
+          'startDate': challenge['startDate'],
+          'endDate': challenge['endDate'],
+          'isCompleted': challenge['isCompleted'],
+          'lastUpdated': challenge['lastUpdated'],
+        });
+        break;
+
+      case StorageType.firebase:
+        final challengeId = challenge['id'] as String;
+        // Firebase automatically updates if document exists
+        await _firestore
+            .collection('challenges')
+            .doc(challengeId)
+            .set(challenge);
+        break;
+
+      case StorageType.custom:
+      // For custom storage, we'll try to get existing challenges first
+        try {
+          final existingChallenges = await _customStorage.getChallenges();
+          final challengeId = challenge['id'] as String;
+          bool found = false;
+
+          for (int i = 0; i < existingChallenges.length; i++) {
+            if (existingChallenges[i]['id'] == challengeId) {
+              existingChallenges[i] = challenge;
+              found = true;
+              break;
+            }
+          }
+
+          if (!found) {
+            existingChallenges.add(challenge);
+          }
+
+          // Save the updated list back
+          await _customStorage.saveChallenge(challenge);
+        } catch (e) {
+          // If custom storage doesn't support getChallenges, just save the new challenge
+          await _customStorage.saveChallenge(challenge);
+        }
+        break;
+    }
+
+    // Log challenge saved event
+    _logStorageEvent('challenge_saved',
+        {'challenge_id': challenge['id'] ?? 'unknown'});
+  }
+
+  Future<List<Map<String, dynamic>>> getChallenges() async {
+    List<Map<String, dynamic>> challenges;
+
+    switch (storageType) {
+      case StorageType.sharedPreferences:
+        final challengeStrings = _prefs.getStringList('challenges') ?? [];
+        challenges = challengeStrings
+            .map((c) => jsonDecode(c) as Map<String, dynamic>)
+            .toList();
+        break;
+
+      case StorageType.sqlite:
+        challenges = await _database.query('challenges');
+        // Convert SQLite integer back to boolean
+        challenges = challenges.map((challenge) {
+          final convertedChallenge = Map<String, dynamic>.from(challenge);
+          if (convertedChallenge.containsKey('isCompleted')) {
+            convertedChallenge['isCompleted'] =
+                convertedChallenge['isCompleted'] == 1;
+          }
+          return convertedChallenge;
+        }).toList();
+        break;
+
+      case StorageType.hive:
+        final challengeKeys = _hiveBox.keys
+            .where((key) => key.toString().startsWith('challenge_'))
+            .toList();
+        challenges = challengeKeys.map((key) {
+          final data = _hiveBox.get(key) as Map<String, dynamic>;
+          return {
+            'id': data['id'],
+            'title': data['title'],
+            'description': data['description'],
+            'points': data['points'],
+            'type': data['type'],
+            'progress': data['progress'],
+            'startDate': data['startDate'],
+            'endDate': data['endDate'],
+            'isCompleted': data['isCompleted'],
+            'lastUpdated': data['lastUpdated'],
+          };
+        }).toList();
+        break;
+
+      case StorageType.firebase:
+        final snapshot = await _firestore.collection('challenges').get();
+        challenges = snapshot.docs.map((doc) => doc.data()).toList();
+        break;
+
+      case StorageType.custom:
+        challenges = await _customStorage.getChallenges();
+        break;
+    }
+
+    // Decrypt data for local storage
+    if (storageType == StorageType.sharedPreferences ||
+        storageType == StorageType.sqlite ||
+        storageType == StorageType.hive) {
+      challenges =
+          challenges.map((c) => _encryptionService.decryptMap(c)).toList();
+    }
+
+    return challenges;
+  }
+
+  Future<void> deleteChallenge(String challengeId) async {
+    switch (storageType) {
+      case StorageType.sharedPreferences:
+        final challenges = _prefs.getStringList('challenges') ?? [];
+        challenges.removeWhere((challengeString) {
+          final challenge = jsonDecode(challengeString) as Map<String, dynamic>;
+          return challenge['id'] == challengeId;
+        });
+        await _prefs.setStringList('challenges', challenges);
+        break;
+
+      case StorageType.sqlite:
+        await _database.delete(
+          'challenges',
+          where: 'id = ?',
+          whereArgs: [challengeId],
+        );
+        break;
+
+      case StorageType.hive:
+        await _hiveBox.delete('challenge_$challengeId');
+        break;
+
+      case StorageType.firebase:
+        await _firestore.collection('challenges').doc(challengeId).delete();
+        break;
+
+      case StorageType.custom:
+        await _customStorage.deleteChallenge(challengeId);
+        break;
+    }
+
+    // Log challenge deleted event
+    _logStorageEvent('challenge_deleted', {'challenge_id': challengeId});
+  }
+
+  /// Get a specific challenge by ID
+  Future<Map<String, dynamic>?> getChallenge(String challengeId) async {
+    switch (storageType) {
+      case StorageType.sharedPreferences:
+        final challenges = await getChallenges();
+        try {
+          return challenges.firstWhere((c) => c['id'] == challengeId);
+        } catch (e) {
+          return null;
+        }
+
+      case StorageType.sqlite:
+        final results = await _database.query(
+          'challenges',
+          where: 'id = ?',
+          whereArgs: [challengeId],
+        );
+        if (results.isNotEmpty) {
+          final challenge = Map<String, dynamic>.from(results.first);
+          // Convert SQLite integer back to boolean
+          if (challenge.containsKey('isCompleted')) {
+            challenge['isCompleted'] = challenge['isCompleted'] == 1;
+          }
+          return _encryptionService.decryptMap(challenge);
+        }
+        return null;
+
+      case StorageType.hive:
+        final data = _hiveBox.get('challenge_$challengeId');
+        return data != null ? Map<String, dynamic>.from(data) : null;
+
+      case StorageType.firebase:
+        final doc = await _firestore
+            .collection('challenges')
+            .doc(challengeId)
+            .get();
+        return doc.exists ? doc.data() : null;
+
+      case StorageType.custom:
+        return await _customStorage.getChallenge(challengeId);
+    }
+  }
+
+  Future<void> clearAll() async {
+    switch (storageType) {
+      case StorageType.sharedPreferences:
+        await _prefs.clear();
+        break;
+
+      case StorageType.sqlite:
+        await _database.delete('achievements');
+        await _database.delete('streaks');
+        await _database.delete('challenges'); // Added this line
+        break;
+
+      case StorageType.hive:
+        await _hiveBox.clear();
+        break;
+
+      case StorageType.firebase:
+        final achievements = await _firestore.collection('achievements').get();
+        final streaks = await _firestore.collection('streaks').get();
+        final challenges = await _firestore.collection('challenges').get(); // Added this line
+
+        for (var doc in achievements.docs) {
+          await doc.reference.delete();
+        }
+        for (var doc in streaks.docs) {
+          await doc.reference.delete();
+        }
+        for (var doc in challenges.docs) { // Added this block
+          await doc.reference.delete();
+        }
+        break;
+
+      case StorageType.custom:
+        await _customStorage.clearAll();
+        break;
+    }
+
+    // Log data cleared event
+    _logStorageEvent('data_cleared', {});
+  }
+
 }
